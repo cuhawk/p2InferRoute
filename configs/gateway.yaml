@@ -16,6 +16,8 @@ gateway:
   default_max_tokens: 512
   max_max_tokens: 8192
   health_probe_interval_s: 10
+  strip_think_history: false
+  normalize_oneof_schema: false
 
 security:
   # Empty list => auth disabled (local development). To enable, set e.g.

@@ -275,6 +275,11 @@ class GatewayCfg(BaseModel):
     default_max_tokens: int = Field(default=512, ge=1)
     max_max_tokens: int = Field(default=8192, ge=1)
     health_probe_interval_s: float = Field(default=10.0, gt=0)
+    # Opt-in Core AI request middleware toggles:
+    # - strip_think_history (open-webui#23339): strip <think>...</think> from prior assistant turns
+    # - normalize_oneof_schema (cc-switch#7459): flatten unsupported oneOf/anyOf JSON schemas
+    strip_think_history: bool = False
+    normalize_oneof_schema: bool = False
 
 
 class AppConfig(BaseModel):
@@ -344,9 +349,27 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     return cfg
 
 
+def _apply_env_flag_overrides(cfg: AppConfig) -> AppConfig:
+    """Apply optional environment boolean overrides for CLI/container middleware toggles."""
+    truthy = {"1", "true", "yes", "on"}
+    falsy = {"0", "false", "no", "off"}
+    for env_key, attr in (
+        ("INFERRROUTE_STRIP_THINK_HISTORY", "strip_think_history"),
+        ("INFERRROUTE_NORMALIZE_ONEOF_SCHEMA", "normalize_oneof_schema"),
+    ):
+        raw = os.environ.get(env_key)
+        if raw is None:
+            continue
+        norm = raw.strip().lower()
+        if norm in truthy:
+            setattr(cfg.gateway, attr, True)
+        elif norm in falsy:
+            setattr(cfg.gateway, attr, False)
+    return cfg
+
+
 def default_config() -> AppConfig:
     """Load the standard config file, falling back to built-in defaults for dev/CI."""
     p = Path(os.environ.get("INFERRROUTE_CONFIG", DEFAULT_CONFIG_PATH))
-    if p.exists():
-        return load_config(p)
-    return AppConfig()
+    cfg = load_config(p) if p.exists() else AppConfig()
+    return _apply_env_flag_overrides(cfg)

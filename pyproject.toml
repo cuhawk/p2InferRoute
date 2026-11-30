@@ -45,6 +45,7 @@ dev = [
 
 [project.scripts]
 inferroute = "inferroute.cli:main"
+kvroute-bench = "inferroute.kvroute_bench:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -90,7 +91,18 @@ disallow_incomplete_defs = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["pynvml", "prometheus_client", "yaml", "psutil", "uvicorn.*", "opentelemetry.*"]
+module = [
+    "pynvml",
+    "prometheus_client",
+    "yaml",
+    "psutil",
+    "uvicorn.*",
+    "opentelemetry.*",
+    "matplotlib",
+    "matplotlib.*",
+    "PIL",
+    "PIL.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

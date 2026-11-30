@@ -1,0 +1,26 @@
+# p2InferRoute (InferRoute + kvroute-bench)
+
+> OpenAI-compatible LLM inference gateway, KV-cache prefix-affinity router, reasoning/schema request middleware, and reproducible routing benchmark suite for `llama.cpp`, `vLLM`, and `SGLang`.
+
+## Core Capabilities
+- **KV-Cache Prefix-Affinity Routing (`inferroute/routing/affinity.py`, `inferroute/dispatch.py`):** Cumulative SHA-256 prefix hashing + longest warm-prefix matching + rendezvous hashing fallback + per-replica in-flight admission cap.
+- **Tiered Strict JSON Schema Cascade (`inferroute/routing/schema_cascade.py`):** Draft 2020-12 strict structured-output validation with automatic escalation across quality tiers.
+- **Reasoning History Middleware (`inferroute/middleware.py` — `open-webui#23339`):** Opt-in `--strip-think-history` / `X-InferRoute-Strip-Think: 1` / `gateway.strip_think_history` strips `<think>...</think>` blocks from prior `assistant` turns before upstream dispatch, keeping `user`/`system`/`tool` turns intact.
+- **JSON Schema `oneOf`/`anyOf` Normalizer (`inferroute/middleware.py` — `cc-switch#7459`):** Opt-in `--normalize-oneof-schema` / `X-InferRoute-Normalize-OneOf: 1` / `gateway.normalize_oneof_schema` flattens unsupported top-level and nested `oneOf`/`anyOf` schemas (object variants, nullable unions, literal enums, local `$ref`s) into strict OpenAI-compatible root `type: "object"` schemas while preserving gateway-side Draft 2020-12 validation.
+- **Reproducible Routing Benchmark (`inferroute/kvroute_bench.py`, CLI `kvroute-bench`):** Compares `round_robin`, `least_loaded`, and `prefix_affinity` in deterministic exact-LRU simulation (`--mode sim`, no GPU) or live OpenAI-compatible replica HTTP/SSE mode (`--mode live`).
+- **Colab GPU & Determinism Audits:**
+  - `benchmarks/colab_vllm_sglang_prefix_bench.py` — Live 2-replica `vLLM` / `SGLang` prefix-routing runner for Colab `L4`/`G4`.
+  - `benchmarks/batch_invariance_audit.py` — Greedy decoding batch-invariance audit (`batch=1,8,16,32`) for PyTorch CUDA and `vLLM` (`VLLM_BATCH_INVARIANT=1`, `vllm#27433`).
+
+## Key Entry Points
+- `inferroute serve [--strip-think-history] [--normalize-oneof-schema]` — Start the OpenAI-compatible gateway (`POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, `GET /metrics`).
+- `kvroute-bench --mode sim|live` — Compare routing policies and emit CSV/JSON/PNG/GIF artifacts.
+- `configs/gateway.yaml` — Declarative provider & model registry.
+- `benchmarks/RESULTS.md` — Verified live 2-replica `llama.cpp` Wave 5 A/B methodology (`46.74% -> 55.76%` KV hit, p99 TTFT `2,992.43 -> 2,281.05 ms`, mean TPOT `50.30 -> 29.33 ms`).
+- `ARCHITECTURE.md` — Request lifecycle, streaming commit semantics, circuit breakers, and observability.
+- `BENCHMARKING.md` — Measurement rules (simulated vs live labeling).
+
+## Scope Boundaries
+- Process-local prefix-affinity state does not synchronize across multiple gateway instances.
+- Simulated numbers (`--mode sim` and mock providers) are explicitly labeled `simulated` and must never be reported as live GPU hardware performance.
+- Live `vLLM`/`SGLang` GPU benchmark results are not claimed until executed on real GPU replicas via `benchmarks/colab_vllm_sglang_prefix_bench.py`.

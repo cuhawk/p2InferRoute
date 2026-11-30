@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default=None)
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--reload", action="store_true", help="dev auto-reload")
+    p_serve.add_argument(
+        "--strip-think-history",
+        action="store_true",
+        help="strip <think>...</think> blocks from prior assistant turns before upstream dispatch",
+    )
+    p_serve.add_argument(
+        "--normalize-oneof-schema",
+        action="store_true",
+        help="flatten unsupported oneOf/anyOf JSON schemas in response_format and tool parameters",
+    )
 
     p_models = sub.add_parser("models", help="list configured models")
     _add_config_arg(p_models)
@@ -117,7 +128,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    if args.config:
+        os.environ["INFERRROUTE_CONFIG"] = str(args.config)
+    if args.strip_think_history:
+        os.environ["INFERRROUTE_STRIP_THINK_HISTORY"] = "1"
+    if args.normalize_oneof_schema:
+        os.environ["INFERRROUTE_NORMALIZE_ONEOF_SCHEMA"] = "1"
     cfg = load_config(args.config) if args.config else default_config()
+    if args.strip_think_history:
+        cfg.gateway.strip_think_history = True
+    if args.normalize_oneof_schema:
+        cfg.gateway.normalize_oneof_schema = True
     if args.host:
         cfg.gateway.host = args.host
     if args.port:

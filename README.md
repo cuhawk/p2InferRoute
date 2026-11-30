@@ -1,259 +1,189 @@
-# InferRoute
+# p2InferRoute (`inferroute` + `kvroute-bench`)
 
-**OpenAI-compatible LLM inference gateway, intelligent model router, and
-benchmarking platform.**
+**Stop blowing your KV cache on round-robin, choking multi-turn reasoning models on `<think>` bloat, and eating upstream HTTP 400s on `oneOf` JSON schemas.**
 
-InferRoute is not a thin reverse proxy. Every request is classified,
-filtered against a declarative model registry, scored by a deterministic
-routing strategy, admitted through backpressure controls, dispatched with
-per-provider reliability policies (timeouts, bounded retries, circuit
-breakers, fallback), and observed end-to-end — with a benchmarking
-platform built in so the reliability and routing claims are *measured*,
-not asserted.
+`p2InferRoute` is an OpenAI-compatible LLM inference gateway, KV-cache prefix-affinity router, reasoning/schema middleware layer, and reproducible benchmark harness built for `llama.cpp`, `vLLM`, and `SGLang` fleets.
+
+![p2InferRoute and kvroute-bench terminal demo](assets/kvroute_demo.gif)
+
+---
+
+## 30-Second Quick Start
 
 ```bash
 uv sync
-uv run inferroute serve          # http://127.0.0.1:8000 — works out of the box on mock providers
+
+# 1. Start the gateway with reasoning-history cleanup + oneOf schema normalization
+uv run inferroute serve --strip-think-history --normalize-oneof-schema
+
+# 2. Run the deterministic exact-LRU KV prefix routing benchmark (no GPU needed)
+uv run kvroute-bench --mode sim --replicas 2 --prefixes 20 --cache-capacity 12 --requests 240
 ```
+
+Drop it directly behind the official OpenAI SDK:
 
 ```python
 import openai
 
 client = openai.OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
 resp = client.chat.completions.create(
-    model="auto",  # let the router decide
-    messages=[{"role": "user", "content": "def fib(n): ..."}],
+    model="auto",
+    messages=[
+        {"role": "system", "content": "You are a concise systems assistant."},
+        {"role": "assistant", "content": "<think>long prior scratchpad...</think>Earlier answer."},
+        {"role": "user", "content": "Follow up with a strict JSON summary."},
+    ],
+    extra_headers={"X-InferRoute-Strip-Think": "1", "X-InferRoute-Normalize-OneOf": "1"},
+    extra_body={"route": {"strategy": "prefix_affinity"}},
 )
-print(resp.model)  # backend-reported model
-print(resp.inferroute["route_trace"])  # why it was chosen
+print(resp.model, resp.inferroute["route_trace"])
 ```
 
-## What problem does it solve?
+---
 
-Teams running several models — a small fast one, a coder, a reasoner,
-plus hosted APIs — face the same questions per request:
+## Measured Results: Live `llama.cpp` vs Deterministic Simulation
 
-- **Which model should serve this request?** A one-line question should
-  not hit the 70B reasoner; a hard coding task should not hit the 0.5B.
-- **What happens when a backend is slow, broken, or overloaded?**
-- **What did that answer cost, and can we trust the numbers?**
+> **Measurement Discipline:** Live inference numbers and exact-LRU simulator numbers are kept strictly separate below. Never compare simulated timings against GPU hardware timings.
 
-InferRoute answers all three: it routes per request (task type, privacy,
-context length, capabilities, live latency, queue depth, cost, health,
-quality tier), degrades gracefully (fallback before first token, circuit
-breakers, bounded retries, queue protection), and accounts honestly
-(cost is declared pricing × usage; local models report $0 API cost while
-stating infrastructure cost is real; anything unmeasured says
-`NOT MEASURED`; anything simulated is labeled).
+### 1. Live 2-Replica `llama.cpp` SSE Routing A/B (Real Model Compute)
 
-## Architecture
+Measured over loopback HTTP against **two live `llama.cpp` workers** serving `SmolLM2-135M Q4_K_M` from cold caches per arm (`64` streaming requests, concurrency `4`, `16` conversations × `4` turns, TTFT SLO `400 ms`, TPOT SLO `150 ms`). Full reproduction commands in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
+| Policy | Mode | KV Cache Hit Rate | TTFT p50 (ms) | TTFT p95 (ms) | TTFT p99 (ms) | Mean TPOT (ms) | SLO Goodput (req/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `round_robin` | **live (`llama.cpp`)** | 46.74% | 1,262.55 | 2,330.90 | 2,992.43 | 50.30 | 0.42 |
+| `prefix_affinity` | **live (`llama.cpp`)** | **55.76%** (+9.02 pp) | **1,170.71** | **2,272.40** | **2,281.05** (-23.8%) | **29.33** (-41.7%) | 0.41 |
+
+### 2. Deterministic Exact-LRU Multi-Replica Benchmark (`kvroute-bench --mode sim`)
+
+Reproducible CPU-only discrete-event model (`R=2` replicas, `W=20` shared prefixes, `C=12` KV prefix slots per replica, `N=240` requests, concurrency `4`, seed `42`). Because `C < W <= R × C`, prefix-affinity partitions prefixes cleanly across replicas (`0` evictions), whereas KV-blind policies thrash both caches:
+
+| Policy | Mode | KV Hit Rate | Cached Prompt Tokens | TTFT p50 (ms) | TTFT p99 (ms) | Mean TPOT (ms) | SLO Goodput (req/s) | LRU Evictions |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `round_robin` | *simulated (LRU)* | 56.67% | 53.33% | 16.67 | 320.58 | 14.23 | 2.28 | 80 |
+| `least_loaded` | *simulated (LRU)* | 54.17% | 50.98% | 16.67 | 346.00 | 13.99 | 2.18 | 86 |
+| `prefix_affinity` | *simulated (LRU)* | **91.67%** | **86.27%** | 16.67 | **237.68** | 14.72 | **3.80** | **0** |
+
+Artifacts emitted directly by `kvroute-bench`: [benchmarks/kvroute_comparison.csv](benchmarks/kvroute_comparison.csv) · [benchmarks/kvroute_comparison.json](benchmarks/kvroute_comparison.json)
+
+![kvroute-bench simulated comparison chart](assets/kvroute_comparison.png)
+
+*(Mock gateway stack sweeps and `task_aware` A/B artifacts remain preserved in `benchmarks/results/` and `benchmarks/reports/`.)*
+
+---
+
+## Core AI Gateway Middleware
+
+Both features live in [`inferroute/middleware.py`](inferroute/middleware.py), are **opt-in** (default `false` for zero breaking changes), and work identically across non-streaming and SSE streaming completions.
+
+### 1. Reasoning History Cleanup — `strip_think_history` (`open-webui#23339`)
+Reasoning models (`DeepSeek-R1`, `QwQ`, `Qwen3` thinking variants) emit `<think>...</think>` blocks. Forwarding prior assistant `<think>` blocks back into subsequent turns inflates prompt KV usage and induces `<think>` tag imitation loops.
+- **Enable globally:** `inferroute serve --strip-think-history` or `gateway.strip_think_history: true` in `configs/gateway.yaml` (or env `INFERRROUTE_STRIP_THINK_HISTORY=1`).
+- **Toggle per request:** HTTP header `X-InferRoute-Strip-Think: 1` (or `0` to bypass when globally enabled).
+- **Guarantees:** Removes closed `<think>...</think>` blocks **only** from prior `assistant` turns (both string and multimodal text parts), shrinks the prompt before token estimation and prefix hashing, never alters `user`, `system`, `developer`, or `tool` turns, and reports stripped character counts via `x-inferroute-think-stripped` and `inferroute.middleware.strip_think_history`.
+
+### 2. Strict Backend JSON Schema Normalizer — `normalize_oneof_schema` (`cc-switch#7459`)
+Many OpenAI-compatible inference engines and structured-output grammar compilers reject top-level `oneOf` / `anyOf` unions in `response_format.json_schema.schema` or `tools[*].function.parameters` with HTTP 400.
+- **Enable globally:** `inferroute serve --normalize-oneof-schema` or `gateway.normalize_oneof_schema: true` in `configs/gateway.yaml` (or env `INFERRROUTE_NORMALIZE_ONEOF_SCHEMA=1`).
+- **Toggle per request:** HTTP header `X-InferRoute-Normalize-OneOf: 1` (or `0` to disable per request).
+- **What it rewrites:**
+  - Flattens multi-variant object `oneOf`/`anyOf` into a root `"type": "object"` schema, merging properties (combining conflicting `const` discriminators into `enum`), intersecting `required` keys, and preserving `"additionalProperties": false` when universal across variants.
+  - Collapses nullable unions (`[T, {"type": "null"}]`) into Draft 2020-12 type arrays (`"type": ["string", "null"]`).
+  - Collapses literal `const`/`enum` unions into `"enum": [...]`.
+  - Dereferences local `#/$defs/...` and `#/definitions/...` branches inside `oneOf`/`anyOf`.
+  - **Dual-layer preservation:** Sends the normalized schema upstream to prevent HTTP 400s while `schema_cascade` validates the returned JSON locally against the **original** strict Draft 2020-12 schema!
+
+---
+
+## `kvroute-bench`, Live GPU Benchmarking & Batch-Invariance Audit
+
+### Run `kvroute-bench`
+```bash
+# Deterministic exact-LRU simulator (CI-safe, no GPU required)
+uv run kvroute-bench --mode sim --replicas 2 --prefixes 20 --cache-capacity 12 --requests 240
+
+# Live OpenAI-compatible replicas (llama.cpp, vLLM, SGLang)
+uv run kvroute-bench --mode live \
+  --endpoints http://127.0.0.1:8001/v1,http://127.0.0.1:8002/v1 \
+  --model Qwen/Qwen2.5-1.5B-Instruct \
+  --policies prefix_affinity --prefixes 24 --requests 120 --concurrency 4
+```
+
+### Live 2-Replica `vLLM` / `SGLang` Runner (Colab `L4` / `G4`)
+[`benchmarks/colab_vllm_sglang_prefix_bench.py`](benchmarks/colab_vllm_sglang_prefix_bench.py) boots two real `vLLM` (`--enable-prefix-caching`) or `SGLang` (RadixAttention) replicas on one GPU, restarts them cleanly between policy arms for cold-cache fairness, and writes `benchmarks/vllm_sglang_prefix_routing.csv`:
+
+```bash
+# Validate commands locally without a GPU
+uv run python benchmarks/colab_vllm_sglang_prefix_bench.py --dry-run
+
+# Run live on Colab L4 / G4
+python benchmarks/colab_vllm_sglang_prefix_bench.py --engine both \
+  --model Qwen/Qwen2.5-1.5B-Instruct --replicas 2 --prefixes 24 --requests 120
+```
+
+### Greedy Decoding Batch-Invariance Audit (`vllm#27433`)
+[`benchmarks/batch_invariance_audit.py`](benchmarks/batch_invariance_audit.py) tests whether greedy decoding (`temperature=0` / `do_sample=False`) stays bit-identical across batch sizes `1, 8, 16, 32` — both on local PyTorch CUDA models and against live `vLLM` servers with `VLLM_BATCH_INVARIANT=0` vs `VLLM_BATCH_INVARIANT=1`:
+
+```bash
+# Deterministic CPU FP32 reduction-order self-test (CI-safe, explicitly labeled synthetic)
+uv run python benchmarks/batch_invariance_audit.py --mode self-test
+
+# Local PyTorch CUDA greedy audit
+python benchmarks/batch_invariance_audit.py --mode pytorch --model Qwen/Qwen2.5-1.5B-Instruct --batch-sizes 1,8,16,32
+
+# Live vLLM server audit (compare VLLM_BATCH_INVARIANT=0 vs 1)
+python benchmarks/batch_invariance_audit.py --mode vllm --endpoint http://127.0.0.1:8001/v1 \
+  --model Qwen/Qwen2.5-1.5B-Instruct --invariant-flag 1 --batch-sizes 1,8,16,32
+```
+
+---
+
+## Architecture Overview
 
 ```
-client ──▶ middleware (request-id · auth · rate-limit · body limits)
+client ──▶ pure-ASGI GatewayMiddleware (request-id · body limits · rate-limit)
               │
               ▼
         POST /v1/chat/completions
-              │  validate → RouteSpec (strategy/task/privacy/context)
+              │  validate → opt-in middleware (strip_think_history · normalize_oneof_schema)
               ▼
-        RoutingEngine ── deterministic strategy scoring ──▶ decision + audit trace
+        RoutingEngine ── deterministic scoring (prefix_affinity · schema_cascade · task_aware · balanced)
               │
               ▼
-        ResponseCache (exact-match, opt-in, off by default)
+        ResponseCache (opt-in) ──▶ QueueGuard (max in-flight + queue depth)
               │
               ▼
-        QueueGuard (max in-flight + max queue depth; 503 beyond)
+        Dispatcher (PrefixAffinity LRU + rendezvous hash · circuit breakers · retries · fallback)
+              ├── llama.cpp  (OpenAI-compat + native timings)
+              ├── vLLM       (OpenAI-compat + /metrics queue/KV scraping)
+              ├── SGLang / hosted OpenAI-compatible APIs
+              └── mock       (deterministic simulator for CI)
               │
               ▼
-        Dispatcher (fallback loop · circuit breakers · bounded retries · timeouts)
-              │
-              ├── llama.cpp ────┐
-              ├── vLLM ─────────┤ OpenAI-compatible adapters (one shared HTTP/SSE core)
-              ├── hosted API ───┘
-              └── mock (deterministic simulator — powers CI and controlled benchmarks)
-              │
-              ▼
-        OpenAI-shaped response + inferroute metadata block
-        Prometheus · OTel traces · redacted logs · SQLite store
+        OpenAI response + inferroute metadata (route_trace · stream_telemetry · middleware · cost)
 ```
 
-Details: [ARCHITECTURE.md](ARCHITECTURE.md) · decision records in
-[docs/adr/](docs/adr/) · full API in [docs/API.md](docs/API.md).
+---
 
-## Features
+## What to Distrust / Scope Boundaries
 
-- **OpenAI compatibility** — `/v1/chat/completions` (streaming SSE,
-  temperature, max_tokens, stop, tools, usage, `stream_options`),
-  `/v1/models`. Unknown parameters a backend cannot honor are dropped
-  upstream and reported in `compat_notes` — never silently claimed.
-- **Declarative model registry** (`configs/gateway.yaml`) — context
-  window, quantization, VRAM, capability tags, tools/vision/structured
-  support, privacy class, quality tier, pricing, aliases. No model names
-  hard-coded anywhere in the code.
-- **Deterministic routing** — `explicit`, `lowest_latency`,
-  `lowest_cost`, `private`, `balanced`, `task_aware` (task classification:
-  coding / reasoning / extraction / summarization / chat). Every decision
-  carries an auditable trace (scores, filter reasons, rejections). No RNG,
-  no bandits; total order by `(score, model_name)`.
-- **Reliability engineering** — per-attempt timeouts, TTFT deadline,
-  bounded exponential-backoff retries honoring `Retry-After`, circuit
-  breakers (closed/open/half-open with probe slots), fallback chains,
-  token-bucket rate limiting, queue protection, cancellation cleanup.
-  Streaming falls back only before the first token and then commits
-  (no stitched responses from two models).
-- **Observability** — Prometheus (`/metrics`, `inferroute_*`), OpenTelemetry
-  spans request→route→queue→provider→first-token→stream→completion
-  (OTLP export optional), secret-redacting structured logs, SQLite store
-  of requests/decisions/costs, GPU telemetry via NVML (graceful without
-  NVIDIA hardware).
-- **Honest cost tracking** — declared per-token pricing; local models:
-  `$0` API cost with an explicit note that electricity/hardware cost is
-  real but not included; unpriced remote: unknown, not zero.
-- **Benchmarks** — `bench`, `loadtest`, `route-bench` with warmup
-  separation, interpolated percentiles, hardware fingerprints, live GPU
-  sampling, JSON/JSONL artifacts and Markdown/HTML reports.
-- **Optional exact-match response cache** — off by default, never caches
-  sensitive requests, honestly labeled hits (see
-  [ADR 0004](docs/adr/0004-response-cache-policy.md)).
+Honest engineering means stating exactly what this repository **does not** prove yet:
 
-## Quick start
+1. **Simulated ≠ GPU numbers:** `kvroute-bench --mode sim` and `configs/gateway.yaml` mock providers model exact LRU eviction and discrete-event prefill queueing, not real CUDA kernel execution, PCIe transfer, or PagedAttention block fragmentation. Always read the `mode` column (`simulated` vs `live`).
+2. **Live `vLLM` / `SGLang` GPU CSV not yet populated in git:** The `llama.cpp` 2-replica numbers (`46.74% -> 55.76%` KV hit, `2,992 -> 2,281 ms` p99 TTFT, `50.30 -> 29.33 ms` TPOT) are real measurements from `benchmarks/RESULTS.md`. Live `vLLM` / `SGLang` GPU results require running `benchmarks/colab_vllm_sglang_prefix_bench.py` on a CUDA GPU — no GPU numbers are fabricated or claimed in advance.
+3. **Process-local affinity state:** `PrefixAffinity` maintains a bounded in-memory LRU table per gateway process. Horizontally scaled multi-replica gateways without sticky upstream L7 hashing will split prefix visibility.
+4. **Upstream `oneOf` flattening vs strict mutual exclusion:** Flattening an object `oneOf` into a single root `"type": "object"` relaxes mutual exclusion inside the upstream grammar engine so strict backends stop returning HTTP 400. Gateway-side `schema_cascade` still enforces the original Draft 2020-12 `oneOf` constraint on non-streaming `strict: true` responses, but streaming responses and raw tool calls rely on the relaxed upstream schema.
+5. **No semantic prefix matching:** `prefix_keys` matches exact canonical message-turn boundaries via SHA-256; edits to the system prompt invalidate prefix reuse just like underlying engine KV caches.
+
+---
+
+## Development & Verification
 
 ```bash
-# 0) install
-uv sync
-
-# 1) run the gateway (mock providers, no GPU/key needed)
-uv run inferroute serve
-
-# 2) inspect the system
-uv run inferroute models          # registry table
-uv run inferroute providers       # health + GPU
-uv run inferroute route "fix this race condition in my asyncio code"   # dry-run + trace
-
-# 3) talk to it (OpenAI SDK, curl, or anything OpenAI-compatible)
-curl -s http://127.0.0.1:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"hello"}],"max_tokens":64}'
-
-# 4) benchmark
-uv run inferroute bench --models local-mini,local-reasoner --concurrency 1,4 \
-  --requests 50 --warmup 5
-uv run inferroute route-bench --baseline-model local-reasoner --strategy task_aware
-```
-
-Point a real backend at it: enable `llama-cpp-local` or `vllm-local` in
-`configs/gateway.yaml` and start the server
-(`llama-server -m <gguf> -c 8192 --port 8081` / `vllm serve <model>
---port 8001`); the registry, router, fallbacks and benchmarks work
-unchanged.
-
-## Streaming and replica routing
-
-- Completed SSE responses include `inferroute.stream_telemetry`. TTFT is measured from gateway ingress to the first content or tool-call delta. ITL uses consecutive token timestamps when the provider exposes single-token boundaries. Other backends expose inter-delta latency and use reported completion tokens to compute TPOT from the first and last output deltas. Single-token completions have zero TPOT.
-- Prometheus exposes empirical TTFT p50/p95/p99 over the last 1,024 completed streams per provider and model. SLO goodput in requests per second is `sum(rate(inferroute_stream_slo_met_total[5m]))`. Set `gateway.slo_ttft_ms` and `gateway.slo_tpot_ms` to define the two inclusive limits.
-- Set `route.strategy: prefix_affinity` and assign interchangeable replica models a common `replica_group` and `served_model_name`. The gateway uses rendezvous hashing for cold prefixes and prefers the longest known message prefix for warm requests. At the per-worker in-flight threshold it prefers another available replica. If every replica is above the threshold, it chooses the least loaded one. Affinity state is bounded and local to each gateway process.
-- Automatic non-streaming requests with `response_format.type: json_schema` and `json_schema.strict: true` enter the schema cascade. The fastest eligible model in the lowest quality tier goes first. Invalid JSON or schema-invalid output advances to a higher tier within the fallback budget. The gateway validates against JSON Schema Draft 2020-12. Explicit models stay pinned, and an exhausted validation chain returns HTTP 502.
-
-## Measured results
-
-Measured on the author's machine — AMD Ryzen AI 9 HX 370 (24 logical
-cores), 64 GB RAM, NVIDIA RTX 5080 Laptop GPU (16 GB) — against **live
-uvicorn streaming** with the deterministic mock backends from
-`configs/gateway.yaml` (50 measured + 5 warmup requests per cell, 128
-output tokens, seed 42). Timings measure the real gateway stack (HTTP,
-routing, reliability, SSE streaming); **inference itself is simulated**
-— these are not model-compute numbers.
-
-| Cell | c | total p50 | total p95 | TTFT p50 | ITL mean | tok/s | rps | errors |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| local-mini | 1 | 3548 ms | 3689 ms | 99 ms | 27.2 ms | 32 | 0.25 | 0 |
-| local-mini | 4 | 3502 ms | 3577 ms | 97 ms | 26.7 ms | 125 | 0.98 | 0 |
-| local-coder | 1 | 3568 ms | 4075 ms | 99 ms | 28.0 ms | 32 | 0.25 | 0 |
-| local-coder | 4 | 3742 ms | 3930 ms | 94 ms | 29.0 ms | 117 | 0.91 | 0 |
-| local-reasoner | 1 | 6711 ms | 6915 ms | 430 ms | 49.0 ms | 17 | 0.14 | 0 |
-| local-reasoner | 4 | 6677 ms | 6823 ms | 429 ms | 49.2 ms | 66 | 0.52 | 0 |
-
-TTFT/ITL include real per-chunk gateway overhead (mock profiles declare
-90/22 ms and 420/45 ms; the delta is JSON+SSE serialization and transport
-cost measured end-to-end). Throughput (tok/s) and rps scale with
-concurrency as expected.
-
-Full artifacts (per-request JSONL, summary JSON, Markdown/HTML reports,
-hardware + GPU telemetry during the runs):
-
-- `benchmarks/results/bench-20261003-213243-dbcc/` — local-mini + local-coder
-- `benchmarks/results/bench-20261003-214021-ddef/` — local-reasoner
-- `benchmarks/results/loadtest-20261003-215345.json` — concurrency sweep
-  (local-mini, c=1/2/4/8: rps 0.24 → 2.04, zero errors)
-- `benchmarks/results/routebench-20261003-215346-2f62/` — routing A/B
-- `benchmarks/reports/*.md` / `*.html` — human-readable reports
-
-**Routing A/B (mixed chat/coding/extraction/summarization workload, 60
-requests, concurrency 4, seed 7; arm A = fixed `local-reasoner`, arm B =
-`task_aware` routing):** routing cut mean request latency by 27%
-(5202 → 3793 ms) and mean TTFT by 54% (433 → 198 ms) by right-sizing each
-task to the cheapest capable model. At the tail the arms tie (p95/p99
-within ±70 ms of each other — both arms queue behind reasoner-speed
-requests). Error rate (0.0) and estimated cost ($0, all local) identical.
-Conclusion: **routing wins mean latency and TTFT on this measured
-workload; no claim is made about tails.**
-
-### Wave 5 SSE routing A/B
-
-Observed on two live llama.cpp CPU replicas running SmolLM2-135M Q4_K_M. Each arm used 64 streaming requests, concurrency 4, and TTFT and TPOT SLOs of 400 ms and 150 ms.
-
-| Policy | KV cache hit rate | TTFT p50 (ms) | TTFT p95 (ms) | TTFT p99 (ms) | Mean TPOT (ms) | SLO goodput (req/s) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| round_robin | 46.74% | 1262.55 | 2330.90 | 2992.43 | 50.30 | 0.42 |
-| prefix_affinity | 55.76% | 1170.71 | 2272.40 | 2281.05 | 29.33 | 0.41 |
-
-[Benchmark methodology and reproduction](benchmarks/RESULTS.md)
-
-## Project layout
-
-```
-inferroute/
-  api/            FastAPI app, schemas, SSE, ops endpoints, pure-ASGI middleware
-  providers/      provider contract + mock, llama.cpp, vLLM, OpenAI-compat adapters
-  routing/        engine (strategies/filters/trace), task classifier, health monitor
-  reliability/    circuit breaker, retry, rate limiter, queue guard
-  bench/          load generator, bench runner, routing A/B, stats, reports
-  observability/  Prometheus metrics, OTel tracing, redacted logging
-  telemetry/      GPU monitor (NVML, optional), hardware fingerprint
-  dispatch.py     fallback + streaming commit semantics
-  cache.py cost.py store.py config.py registry.py
-configs/gateway.yaml        the model registry + provider declarations
-dashboard/                  static dashboard + Grafana dashboard JSON
-benchmarks/scenarios/       benchmark workload definitions
-tests/unit  tests/integration   167 tests — no GPU, no API keys, no network
-docs/adr/                   architecture decision records
-```
-
-## Documentation
-
-- [ARCHITECTURE.md](ARCHITECTURE.md) — components, request lifecycle, provider contract
-- [BENCHMARKING.md](BENCHMARKING.md) — methodology and honesty rules
-- [docs/API.md](docs/API.md) — endpoints, extensions, error codes
-- [SECURITY.md](SECURITY.md) · [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
-- [CONTRIBUTING.md](CONTRIBUTING.md) — including the non-negotiable rules
-- [PLAN.md](PLAN.md) — original engineering plan
-- [docs/adr/](docs/adr/) — decisions (config/secrets, capability honesty,
-  SQLite store, cache policy, deterministic routing, mock-first testing,
-  streaming fallback, explicit-model semantics, pure-ASGI middleware)
-
-## Development
-
-```bash
-uv run pytest -q                 # 167 tests, ~15 s, machine-independent
+uv run pytest -v                              # full unit + integration suite (no GPU/API keys)
 uv run ruff check . && uv run ruff format --check .
 uv run mypy inferroute
-docker compose up gateway        # containerized; profiles for llama.cpp/vLLM/observability
 ```
 
-CI (GitHub Actions) runs ruff, mypy and pytest on 3.12/3.13, builds the
-Docker image and smoke-tests `/health`. Note: the authoring machine has no
-Docker daemon, so the Dockerfile/compose were validated statically (and are
-built by CI) rather than run locally.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+- [ARCHITECTURE.md](ARCHITECTURE.md) · [BENCHMARKING.md](BENCHMARKING.md) · [docs/API.md](docs/API.md) · [llms.txt](llms.txt)
+- License: MIT ([LICENSE](LICENSE))

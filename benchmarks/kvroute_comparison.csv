@@ -1,0 +1,4 @@
+policy,mode,replicas,prefixes,cache_capacity,requests,concurrency,seed,kv_cache_hit_rate,cached_token_ratio,evictions,ttft_p50_ms,ttft_p95_ms,ttft_p99_ms,mean_tpot_ms,slo_goodput_rps,elapsed_s,workload_note
+round_robin,simulated,2,20,12,240,4,42,0.5667,0.5333,80,16.67,181.33,320.58,14.23,2.28,59.715,SIMULATED (exact per-replica LRU KV eviction + discrete-event queueing; NOT live GPU numbers)
+least_loaded,simulated,2,20,12,240,4,42,0.5417,0.5098,86,16.67,181.33,346.0,13.99,2.18,59.128,SIMULATED (exact per-replica LRU KV eviction + discrete-event queueing; NOT live GPU numbers)
+prefix_affinity,simulated,2,20,12,240,4,42,0.9167,0.8627,0,16.67,181.33,237.68,14.72,3.8,57.927,SIMULATED (exact per-replica LRU KV eviction + discrete-event queueing; NOT live GPU numbers)
