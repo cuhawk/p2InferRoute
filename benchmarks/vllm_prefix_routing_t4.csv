@@ -1,0 +1,4 @@
+policy,mode,replicas,prefixes,cache_capacity,requests,concurrency,seed,kv_cache_hit_rate,cached_token_ratio,evictions,ttft_p50_ms,ttft_p95_ms,ttft_p99_ms,mean_tpot_ms,slo_goodput_rps,elapsed_s,workload_note,engine,model,gpu_name,gpu_vram_mb,engine_version,dtype
+round_robin,live,2,24,,120,4,42,0.0,0.0,,146.55,255.52,1625.2,49.73,0.0,47.514,LIVE OpenAI-compatible HTTP/SSE run against 2 replica(s),vllm,Qwen/Qwen2.5-0.5B-Instruct,Tesla T4,15360,0.34.0,float16
+least_loaded,live,2,24,,120,4,42,0.0,0.0,,146.2,261.94,276.83,49.12,0.0,46.029,LIVE OpenAI-compatible HTTP/SSE run against 2 replica(s),vllm,Qwen/Qwen2.5-0.5B-Instruct,Tesla T4,15360,0.34.0,float16
+prefix_affinity,live,2,24,,120,4,42,0.0,0.0,,134.5,237.36,306.53,46.51,0.56,43.188,LIVE OpenAI-compatible HTTP/SSE run against 2 replica(s),vllm,Qwen/Qwen2.5-0.5B-Instruct,Tesla T4,15360,0.34.0,float16

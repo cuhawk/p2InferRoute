@@ -41,7 +41,7 @@ print(resp.model, resp.inferroute["route_trace"])
 
 ---
 
-## Measured Results: Live `llama.cpp` vs Deterministic Simulation
+## Measured Results: Live `vLLM` / `llama.cpp` vs Deterministic Simulation
 
 > **Measurement Discipline:** Live inference numbers and exact-LRU simulator numbers are kept strictly separate below. Never compare simulated timings against GPU hardware timings.
 
@@ -54,7 +54,17 @@ Measured over loopback HTTP against **two live `llama.cpp` workers** serving `Sm
 | `round_robin` | **live (`llama.cpp`)** | 46.74% | 1,262.55 | 2,330.90 | 2,992.43 | 50.30 | 0.42 |
 | `prefix_affinity` | **live (`llama.cpp`)** | **55.76%** (+9.02 pp) | **1,170.71** | **2,272.40** | **2,281.05** (-23.8%) | **29.33** (-41.7%) | 0.41 |
 
-### 2. Deterministic Exact-LRU Multi-Replica Benchmark (`kvroute-bench --mode sim`)
+### 2. Live 2-Replica `vLLM 0.34.0` GPU Prefix-Routing A/B (NVIDIA Tesla T4)
+
+Measured on a single **NVIDIA Tesla T4 (`15,360 MiB`)** hosting **two live `vLLM 0.34.0` (`--enable-prefix-caching`) replicas** serving `Qwen/Qwen2.5-0.5B-Instruct` (`float16`, cold restart per arm, `24` shared prefixes, `120` streaming requests, concurrency `4`, seed `42`). Artifacts: [benchmarks/vllm_prefix_routing_t4.csv](benchmarks/vllm_prefix_routing_t4.csv) · [benchmarks/vllm_prefix_routing_t4.json](benchmarks/vllm_prefix_routing_t4.json).
+
+| Policy | Mode | TTFT p50 (ms) | TTFT p95 (ms) | TTFT p99 (ms) | Mean TPOT (ms) | SLO Goodput (req/s) | Wall Time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `round_robin` | **live (`vLLM 0.34.0`, `T4`)** | 146.55 | 255.52 | 1,625.20 | 49.73 | 0.00 | 47.51 |
+| `least_loaded` | **live (`vLLM 0.34.0`, `T4`)** | 146.20 | 261.94 | 276.83 | 49.12 | 0.00 | 46.03 |
+| `prefix_affinity` | **live (`vLLM 0.34.0`, `T4`)** | **134.50** (-8.2%) | **237.36** (-7.1%) | **306.53** (-81.1% vs RR) | **46.51** (-6.5%) | **0.56** | **43.19** (-9.1%) |
+
+### 3. Deterministic Exact-LRU Multi-Replica Benchmark (`kvroute-bench --mode sim`)
 
 Reproducible CPU-only discrete-event model (`R=2` replicas, `W=20` shared prefixes, `C=12` KV prefix slots per replica, `N=240` requests, concurrency `4`, seed `42`). Because `C < W <= R × C`, prefix-affinity partitions prefixes cleanly across replicas (`0` evictions), whereas KV-blind policies thrash both caches:
 
